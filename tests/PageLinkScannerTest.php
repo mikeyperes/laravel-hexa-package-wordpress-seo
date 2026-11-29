@@ -2,9 +2,12 @@
 
 namespace hexa_package_wordpress_seo\Tests;
 
+use hexa_core\Security\Http\OutboundHttpRequest;
+use hexa_core\Security\Http\OutboundHttpResponse;
+use hexa_core\Security\Http\OutboundUrlGuard;
+use hexa_core\Security\Http\SafeOutboundHttpClient;
 use hexa_package_wordpress_seo\Services\PageLinkScanner;
 use Illuminate\Support\Facades\Artisan;
-use Illuminate\Support\Facades\Http;
 use Tests\TestCase;
 
 final class PageLinkScannerTest extends TestCase
@@ -109,12 +112,11 @@ HTML;
 
     public function test_scan_marks_dead_links_and_reads_the_sitemap(): void
     {
-        Http::fake([
-            'example.com/missing-page/' => Http::response('', 404),
-            'example.com/sitemap_index.xml' => Http::response('<sitemapindex><sitemap><loc>https://example.com/page-sitemap.xml</loc></sitemap></sitemapindex>'),
-            'example.com/page-sitemap.xml' => Http::response('<urlset><url><loc>https://example.com/about/</loc></url><url><loc>https://example.com/</loc></url></urlset>'),
-            'example.com/*' => Http::response('ok', 200),
-        ]);
+        $this->fakePublicReads([
+            '/missing-page/' => new OutboundHttpResponse(404, [], ''),
+            '/sitemap_index.xml' => new OutboundHttpResponse(200, [], '<sitemapindex><sitemap><loc>https://example.com/page-sitemap.xml</loc></sitemap></sitemapindex>'),
+            '/page-sitemap.xml' => new OutboundHttpResponse(200, [], '<urlset><url><loc>https://example.com/about/</loc></url><url><loc>https://example.com/</loc></url></urlset>'),
+        ], new OutboundHttpResponse(200, [], 'ok'));
 
         $r = $this->scanner()->scan('https://example.com/', self::PAGE);
 
@@ -126,7 +128,7 @@ HTML;
 
     public function test_no_status_skips_link_checks(): void
     {
-        Http::fake(['*' => Http::response('', 404)]);
+        $this->fakePublicReads([], new OutboundHttpResponse(404, [], ''));
 
         $r = $this->scanner()->scan('https://example.com/', self::PAGE, false);
 
@@ -136,7 +138,7 @@ HTML;
 
     public function test_command_reads_a_saved_html_file_and_prints_json(): void
     {
-        Http::fake(['*' => Http::response('', 404)]);
+        $this->fakePublicReads([], new OutboundHttpResponse(404, [], ''));
         $file = tempnam(sys_get_temp_dir(), 'plk');
         file_put_contents($file, self::PAGE);
 
@@ -155,5 +157,14 @@ HTML;
 
         self::assertSame(1, $code);
         self::assertFalse(json_decode(Artisan::output(), true)['success']);
+    }
+
+    private function fakePublicReads(array $responses, OutboundHttpResponse $default): void
+    {
+        $this->app->instance(SafeOutboundHttpClient::class, new SafeOutboundHttpClient(
+            new OutboundUrlGuard(static fn () => ['93.184.216.34']),
+            static fn (OutboundHttpRequest $request): OutboundHttpResponse =>
+                $responses[parse_url($request->target->url, PHP_URL_PATH)] ?? $default,
+        ));
     }
 }

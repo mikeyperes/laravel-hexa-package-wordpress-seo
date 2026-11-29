@@ -2,14 +2,17 @@
 
 namespace hexa_package_wordpress_seo\Services\Indexability;
 
-use Illuminate\Http\Client\Factory as HttpFactory;
-use Illuminate\Http\Client\Pool;
-use Illuminate\Http\Client\Response;
+use GuzzleHttp\Psr7\Uri;
+use GuzzleHttp\Psr7\UriComparator;
+use GuzzleHttp\Psr7\UriResolver;
+use hexa_core\Security\Http\OutboundHttpResponse;
+use hexa_core\Security\Http\SafeOutboundHttpClient;
+use RuntimeException;
 use Throwable;
 
 final class PublicUrlInspector
 {
-    public function __construct(private readonly HttpFactory $http)
+    public function __construct(private readonly SafeOutboundHttpClient $http)
     {
     }
 
@@ -19,27 +22,15 @@ final class PublicUrlInspector
             return $this->failure($url, 'Only public HTTP and HTTPS URLs can be inspected.');
         }
 
-        try {
-            $response = $this->http
-                ->withHeaders($this->headers($options))
-                ->connectTimeout($this->connectTimeout($options))
-                ->timeout($this->timeout($options))
-                ->withOptions($this->requestOptions($options))
-                ->get($url);
-
-            return $this->responsePayload($url, $response, $options);
-        } catch (Throwable $error) {
-            return $this->failure($url, $error->getMessage());
-        }
+        return $this->inspectChunk([$url], $options)[$url];
     }
 
     public function inspectMany(array $urls, array $options = []): array
     {
         $urls = array_values(array_unique(array_filter(array_map('strval', $urls), fn (string $url): bool => $this->isHttpUrl($url))));
         $results = [];
-        // CRITICAL — see BUGLOG.md SEO-BUG-001: the scanner runs on the same
-        // server as the sites, so it is throttled: at most 2 requests at a
-        // time and a pause between rounds.
+        // CRITICAL — see BUGLOG.md SEO-BUG-001. The scanner uses at most two
+        // concurrent requests and pauses between groups to protect the sites.
         $concurrency = max(1, min(2, (int) ($options['concurrency'] ?? 2)));
         $delayMs = max(250, (int) ($options['delay_ms'] ?? 1000));
 
@@ -47,57 +38,94 @@ final class PublicUrlInspector
             if ($chunkIndex > 0) {
                 usleep($delayMs * 1000);
             }
-            $keys = [];
-
-            try {
-                $responses = $this->http->pool(function (Pool $pool) use ($chunk, $chunkIndex, $options, &$keys): array {
-                    $requests = [];
-                    foreach ($chunk as $index => $url) {
-                        $key = 'url_' . $chunkIndex . '_' . $index;
-                        $keys[$key] = $url;
-                        $requests[] = $pool
-                            ->as($key)
-                            ->withHeaders($this->headers($options))
-                            ->connectTimeout($this->connectTimeout($options))
-                            ->timeout($this->timeout($options))
-                            ->withOptions($this->requestOptions($options))
-                            ->get($url);
-                    }
-
-                    return $requests;
-                });
-
-                foreach ($keys as $key => $url) {
-                    $response = $responses[$key] ?? null;
-                    $results[$url] = $response instanceof Response
-                        ? $this->responsePayload($url, $response, $options)
-                        : $this->failure($url, $response instanceof Throwable ? $response->getMessage() : 'No HTTP response was returned.');
-                }
-            } catch (Throwable $error) {
-                foreach ($chunk as $url) {
-                    $results[$url] = $this->failure($url, $error->getMessage());
-                }
-            }
+            $results += $this->inspectChunk($chunk, $options);
         }
 
         return $results;
     }
 
-    private function responsePayload(string $requestedUrl, Response $response, array $options): array
+    /** @return array<string, array> */
+    private function inspectChunk(array $urls, array $options): array
     {
-        $body = $response->body();
-        $bodyBytes = strlen($body);
-        $maxBodyBytes = max(1024, (int) ($options['max_body_bytes'] ?? 10 * 1024 * 1024));
-        $analysisBody = $bodyBytes > $maxBodyBytes ? substr($body, 0, $maxBodyBytes) : $body;
-        $handlerStats = (array) $response->handlerStats();
-        $redirectHistory = $this->splitHeader($response->header('X-Guzzle-Redirect-History'));
-        $redirectStatuses = array_map('intval', $this->splitHeader($response->header('X-Guzzle-Redirect-Status-History')));
-        $finalUrl = trim((string) ($handlerStats['url'] ?? ''));
-        if ($finalUrl === '') {
-            $finalUrl = (string) (end($redirectHistory) ?: $requestedUrl);
+        $timeout = $this->timeout($options);
+        $requestOptions = [
+            'headers' => $this->headers($options),
+            'connect_timeout' => $this->connectTimeout($options),
+            'timeout' => $timeout,
+            'long_running' => $timeout > 60,
+            'max_bytes' => 16777216,
+            'return_redirect_response' => true,
+        ];
+        $maxRedirects = max(0, (int) ($options['max_redirects'] ?? 8));
+        $requests = $history = $results = [];
+        foreach ($urls as $url) {
+            $requests[$url] = ['method' => 'GET', 'url' => $url, 'options' => $requestOptions];
+            $history[$url] = ['urls' => [], 'statuses' => []];
         }
 
-        $contentType = strtolower((string) $response->header('Content-Type'));
+        while ($requests !== []) {
+            try {
+                $responses = $this->http->pool($requests, count($requests));
+            } catch (Throwable $error) {
+                $responses = array_fill_keys(array_keys($requests), $error);
+            }
+
+            foreach ($requests as $url => $request) {
+                unset($requests[$url]);
+                $response = $responses[$url] ?? null;
+                if (! $response instanceof OutboundHttpResponse) {
+                    $results[$url] = $this->failure($url, $response instanceof Throwable ? $response->getMessage() : 'No HTTP response was returned.');
+
+                    continue;
+                }
+
+                try {
+                    $current = $response->effectiveUrl ?? $request['url'];
+                    $locations = $response->headerValues('Location');
+                    if ($maxRedirects > 0 && $response->status >= 300 && $response->status < 400 && $locations !== []) {
+                        if (count($locations) !== 1 || trim($locations[0]) === '') {
+                            throw new RuntimeException('The target returned an invalid redirect.');
+                        }
+                        if (count($history[$url]['urls']) >= $maxRedirects) {
+                            throw new RuntimeException('The target exceeded the redirect limit of '.$maxRedirects.'.');
+                        }
+
+                        $origin = new Uri($current);
+                        $destination = UriResolver::resolve($origin, new Uri($locations[0]));
+                        if (UriComparator::isCrossOrigin($origin, $destination)) {
+                            $request['options']['headers'] = array_filter(
+                                $request['options']['headers'],
+                                static fn ($name): bool => ! in_array(strtolower((string) $name), ['authorization', 'cookie', 'proxy-authorization', 'x-api-key'], true),
+                                ARRAY_FILTER_USE_KEY,
+                            );
+                        }
+                        $request['url'] = (string) $destination;
+                        $history[$url]['urls'][] = $request['url'];
+                        $history[$url]['statuses'][] = $response->status;
+                        $requests[$url] = $request;
+
+                        continue;
+                    }
+
+                    $results[$url] = $this->responsePayload($url, $response, $current, $history[$url], $options);
+                } catch (Throwable $error) {
+                    $results[$url] = $this->failure($url, $error->getMessage());
+                }
+            }
+        }
+
+        return array_replace(array_fill_keys($urls, null), $results);
+    }
+
+    private function responsePayload(string $requestedUrl, OutboundHttpResponse $response, string $finalUrl, array $history, array $options): array
+    {
+        $body = $response->body;
+        $bodyBytes = $response->bodyBytes;
+        $maxBodyBytes = max(1024, (int) ($options['max_body_bytes'] ?? 10 * 1024 * 1024));
+        $analysisBody = $bodyBytes > $maxBodyBytes ? substr($body, 0, $maxBodyBytes) : $body;
+        $redirectHistory = $history['urls'];
+        $redirectStatuses = $history['statuses'];
+        $contentType = strtolower(implode(', ', $response->headerValues('Content-Type')));
         $looksHtml = str_contains($contentType, 'text/html')
             || preg_match('/^\s*(?:<!doctype\s+html|<html\b)/i', $analysisBody) === 1;
         $title = $looksHtml ? $this->extractTitle($analysisBody) : '';
@@ -105,13 +133,13 @@ final class PublicUrlInspector
         $canonical = $looksHtml ? $this->extractCanonical($analysisBody) : '';
         $links = $looksHtml ? $this->extractLinks($analysisBody, $finalUrl) : [];
         $text = $looksHtml ? $this->normalizeText($analysisBody) : '';
-        $blocking = $this->blockingEvidence($response->status(), $response->headers(), $title, $analysisBody);
+        $blocking = $this->blockingEvidence($response->status, $response->headers, $title, $analysisBody);
 
         $payload = [
             "success" => true,
             "requested_url" => $requestedUrl,
             "final_url" => $finalUrl,
-            "status_code" => $response->status(),
+            "status_code" => $response->status,
             "redirected" => $redirectHistory !== [] || $this->normalizeUrl($requestedUrl) !== $this->normalizeUrl($finalUrl),
             "redirect_history" => $redirectHistory,
             "redirect_status_history" => $redirectStatuses,
@@ -122,17 +150,17 @@ final class PublicUrlInspector
             "body_sha256" => hash('sha256', $body),
             "body_text_sha256" => $text !== '' ? hash('sha256', $text) : '',
             "title" => $title,
-            "x_robots_tag" => $this->headerValues($response->headers(), 'X-Robots-Tag'),
+            "x_robots_tag" => $this->headerValues($response->headers, 'X-Robots-Tag'),
             "meta_robots" => $metaRobots,
             "canonical_url" => $canonical !== '' ? $this->absoluteUrl($canonical, $finalUrl) : '',
             "links" => $links,
             "blocked" => $blocking['blocked'],
             "block_reason" => $blocking['reason'],
             "headers" => array_filter([
-                "server" => (string) $response->header('Server'),
-                "www_authenticate" => (string) $response->header('WWW-Authenticate'),
-                "cf_ray" => (string) $response->header('CF-Ray'),
-                "cf_mitigated" => (string) $response->header('CF-Mitigated'),
+                "server" => implode(', ', $response->headerValues('Server')),
+                "www_authenticate" => implode(', ', $response->headerValues('WWW-Authenticate')),
+                "cf_ray" => implode(', ', $response->headerValues('CF-Ray')),
+                "cf_mitigated" => implode(', ', $response->headerValues('CF-Mitigated')),
             ], static fn (string $value): bool => $value !== ''),
             "fetched_at" => now()->toIso8601String(),
             "error" => null,
@@ -180,19 +208,6 @@ final class PublicUrlInspector
             'Accept' => 'text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.5',
             'User-Agent' => (string) ($options['user_agent'] ?? 'Mozilla/5.0 (compatible; HWS-IndexabilityScanner/1.0; +https://hexawebsystems.com)'),
         ], (array) ($options['headers'] ?? []));
-    }
-
-    private function requestOptions(array $options): array
-    {
-        return [
-            'allow_redirects' => [
-                'max' => max(0, (int) ($options['max_redirects'] ?? 8)),
-                'strict' => true,
-                'track_redirects' => true,
-            ],
-            'http_errors' => false,
-            'verify' => true,
-        ];
     }
 
     private function timeout(array $options): int
@@ -341,15 +356,6 @@ final class PublicUrlInspector
         }
 
         return [];
-    }
-
-    private function splitHeader(string $value): array
-    {
-        if (trim($value) === '') {
-            return [];
-        }
-
-        return array_values(array_filter(array_map('trim', explode(',', $value))));
     }
 
     private function absoluteUrl(string $url, string $baseUrl): string

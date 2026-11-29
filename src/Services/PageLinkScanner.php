@@ -7,7 +7,7 @@ use DOMElement;
 use DOMNode;
 use DOMText;
 use hexa_package_wordpress_seo\Services\Indexability\PublicUrlInspector;
-use Illuminate\Http\Client\Factory as HttpFactory;
+use hexa_core\Security\Http\SafeOutboundHttpClient;
 use Throwable;
 
 /**
@@ -36,7 +36,7 @@ final class PageLinkScanner
     private array $addresses = [];
 
     public function __construct(
-        private readonly HttpFactory $http,
+        private readonly SafeOutboundHttpClient $http,
         private readonly PublicUrlInspector $inspector,
     ) {
     }
@@ -319,12 +319,18 @@ final class PageLinkScanner
 
     private function fetch(string $url): string
     {
-        $response = $this->http->withHeaders(['User-Agent' => self::USER_AGENT])->connectTimeout(5)->timeout(25)->get($url);
-        if ($response->failed()) {
-            throw new \RuntimeException('HTTP ' . $response->status() . ' for ' . $url);
+        $response = $this->http->request('GET', $url, [
+            'headers' => ['User-Agent' => self::USER_AGENT],
+            'connect_timeout' => 5,
+            'timeout' => 25,
+            'max_bytes' => 16777216,
+            'max_redirects' => 5,
+        ]);
+        if ($response->status >= 400) {
+            throw new \RuntimeException('HTTP ' . $response->status . ' for ' . $url);
         }
 
-        return $response->body();
+        return $response->body;
     }
 
     private function resolve(string $base, string $href): string
